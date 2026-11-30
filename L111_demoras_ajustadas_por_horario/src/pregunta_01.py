@@ -1,4 +1,85 @@
+from pathlib import Path
+
 import pandas as pd
+
+PROJECT_FOLDER = Path(__file__).resolve().parents[1]
+INPUT_FILE = PROJECT_FOLDER / "data" / "flights_by_carrier_day_hour.csv.gz"
+OUTPUT_FOLDER = PROJECT_FOLDER / "submission"
+
+HOUR = "scheduled_departure_hour"
+AIRLINE = "reporting_airline"
+OPERATED = "operated_flights"
+DELAYED = "delayed_departure_15_flights"
+MIN_OPERATED_FLIGHTS = 100_000
+
+HOURLY_COLUMNS = (HOUR, OPERATED, DELAYED, "delay_rate")
+CARRIER_COLUMNS = (
+    AIRLINE,
+    OPERATED,
+    DELAYED,
+    "delay_rate",
+    "expected_delayed_flights",
+    "observed_to_expected_ratio",
+    "crude_rank",
+    "adjusted_rank",
+)
+
+
+def read_flights(input_file):
+    """Read the compressed flights file with the columns needed."""
+    return pd.read_csv(
+        input_file,
+        compression="gzip",
+        usecols=[HOUR, AIRLINE, OPERATED, DELAYED],
+    )
+
+
+def build_hourly_delay_rates(flights):
+    """Compute the national delay rate for each scheduled departure hour."""
+    hourly = flights.groupby(HOUR, as_index=False)[[OPERATED, DELAYED]].sum()
+    hourly["delay_rate"] = hourly[DELAYED] / hourly[OPERATED]
+    return hourly.sort_values(HOUR).reset_index(drop=True).loc[:, HOURLY_COLUMNS]
+
+
+def compute_expected_delays(flights, hourly):
+    """Sum, per airline, its operated flights times the national hourly rate."""
+    carrier_hour = flights.groupby([AIRLINE, HOUR], as_index=False)[OPERATED].sum()
+    carrier_hour = carrier_hour.merge(hourly[[HOUR, "delay_rate"]], on=HOUR)
+    carrier_hour["expected_delayed_flights"] = (
+        carrier_hour[OPERATED] * carrier_hour["delay_rate"]
+    )
+    return carrier_hour.groupby(AIRLINE, as_index=False)["expected_delayed_flights"].sum()
+
+
+def rank_worst_first(series):
+    """Rank values so that 1 is the highest value."""
+    return series.rank(ascending=False, method="min").astype(int)
+
+
+def build_carrier_adjusted_delays(flights, hourly):
+    """Compare crude and schedule-adjusted delay rankings by airline."""
+    carriers = flights.groupby(AIRLINE, as_index=False)[[OPERATED, DELAYED]].sum()
+    carriers["delay_rate"] = carriers[DELAYED] / carriers[OPERATED]
+    carriers = carriers.merge(compute_expected_delays(flights, hourly), on=AIRLINE)
+    carriers["observed_to_expected_ratio"] = (
+        carriers[DELAYED] / carriers["expected_delayed_flights"]
+    )
+
+    carriers = carriers[carriers[OPERATED] >= MIN_OPERATED_FLIGHTS].copy()
+    carriers["crude_rank"] = rank_worst_first(carriers["delay_rate"])
+    carriers["adjusted_rank"] = rank_worst_first(carriers["observed_to_expected_ratio"])
+
+    carriers = carriers.sort_values("adjusted_rank").reset_index(drop=True)
+    return carriers.loc[:, CARRIER_COLUMNS]
+
+
+def write_csv_tables(tables, output_folder):
+    """Write each table as an uncompressed CSV without the Pandas index."""
+    output_folder = Path(output_folder)
+    output_folder.mkdir(parents=True, exist_ok=True)
+
+    for filename, table in tables.items():
+        table.to_csv(output_folder / filename, index=False)
 
 
 def pregunta_01() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -57,5 +138,19 @@ def pregunta_01() -> tuple[pd.DataFrame, pd.DataFrame]:
         EV,819223,...,1,1
         ...
     """
+    flights = read_flights(INPUT_FILE)
+    hourly = build_hourly_delay_rates(flights)
+    carriers = build_carrier_adjusted_delays(flights, hourly)
 
-    raise NotImplementedError
+    write_csv_tables(
+        {
+            "hourly_delay_rates.csv": hourly,
+            "carrier_adjusted_delays.csv": carriers,
+        },
+        OUTPUT_FOLDER,
+    )
+    return hourly, carriers
+
+
+if __name__ == "__main__":
+    pregunta_01()
