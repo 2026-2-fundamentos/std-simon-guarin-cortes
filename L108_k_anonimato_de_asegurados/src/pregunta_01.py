@@ -1,3 +1,31 @@
+import pandas as pd
+import os
+import json
+import numpy as np
+
+def evaluar_esquema(df, qi):
+    # Tamaño de la clase a la que pertenece cada registro
+    tamano_clase = df.groupby(qi)["age"].transform("size")
+
+    # Registros publicados: los de clases con al menos 5
+    publicados = df[tamano_clase >= 5]
+
+    # Diversidad de smoker en cada clase publicada
+    por_clase = publicados.groupby(qi)["smoker"].agg(["nunique", "size"])
+    sin_diversidad = por_clase[por_clase["nunique"] == 1]
+
+    resumen = {
+        "quasi_identifiers": qi,
+        "equivalence_classes": int(df.groupby(qi).ngroups),
+        "k_before_suppression": int(tamano_clase.min()),
+        "suppressed_records": int(len(df)-len(publicados)),
+        "published_records": int(len(publicados)),
+        "published_classes": int(len(por_clase)),
+        "classes_without_smoker_diversity": int(len(sin_diversidad)),
+        "records_without_smoker_diversity": int(sin_diversidad["size"].sum()),
+    }
+    return resumen, publicados
+
 def pregunta_01():
     """
     Una aseguradora quiere publicar datos de sus afiliados para que un grupo
@@ -79,5 +107,53 @@ def pregunta_01():
           ...
         }
     """
+    df = pd.read_csv("data/insurance.csv.gz", sep=",")
 
-    raise NotImplementedError
+    # Medir el riesgo con los cuasi-identificadores originales
+    qi_original = ["age", "sex", "bmi", "children", "region"]
+    tamanos = df.groupby(qi_original).size()
+    original_k = int(tamanos.min())
+    original_unique_records = int((tamanos == 1).sum())
+
+    # Generalizar edad, bmi e hijos
+    df["age_group"] = pd.cut(df["age"], bins=[17, 29, 39, 49, 64], labels=["18-29", "30-39","40-49", "50-64"]).astype(str)
+    df["bmi_group"] = pd.cut(df["bmi"], bins=[-np.inf, 18.5, 25, 30, np.inf], labels=["bajo peso", "normal", "sobrepeso", "obesidad"], right=False).astype(str)
+    df["children_group"] = pd.cut(df["children"], bins=[-1, 0, 2, np.inf], labels=["0", "1-2", "3+"]).astype(str)
+
+    # Evaluar los dos esquemas
+    esquemas = {
+        "with_children": ["age_group", "sex", "bmi_group", "children_group", "region"],
+        "without_children": ["age_group", "sex", "bmi_group", "region"],
+    }
+    schemes = {}
+    publicados_por_esquema = {}
+    for nombre, qi in esquemas.items():
+        resumen, publicados = evaluar_esquema(df, qi)
+        schemes[nombre] = resumen
+        publicados_por_esquema[nombre] = publicados
+
+    # Elegir el esquema que suprime menos registros
+    selected_scheme = min(schemes, key=lambda n: schemes[n]["suppressed_records"])
+    publicados = publicados_por_esquema[selected_scheme]
+
+    # Armar el reporte
+    report = {
+        "original_k": original_k,
+        "original_unique_records": original_unique_records,
+        "schemes": schemes,
+        "selected_scheme": selected_scheme,
+        "mean_charges_original": float(df["charges"].mean()),
+        "mean_charges_published": float(publicados["charges"].mean()),
+        "smoker_rate_original": float((df["smoker"]=="yes").mean()),
+        "smoker_rate_published": float((publicados["smoker"]=="yes").mean()),
+    }
+
+    # Guardar el reporte y los datos publicados
+    os.makedirs("submission", exist_ok=True)
+    with open("submission/privacy_report.json", "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+
+    columnas = esquemas[selected_scheme] + ["smoker", "charges"]
+    publicados[columnas].to_csv("submission/insurance_published.csv", index=False)
+
+    return report
